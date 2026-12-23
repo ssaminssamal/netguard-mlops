@@ -179,6 +179,28 @@ def download_nsl_kdd(
 # ---------------------------------------------------------------------------
 # 2. 로드 & 라벨 정규화
 # ---------------------------------------------------------------------------
+def _read_raw_csv(path: Path) -> pd.DataFrame:
+    """NSL-KDD 원시 CSV를 읽는다.
+
+    pandas 3.1+ 는 대용량 로컬 CSV 를 스레드 병렬로 읽는데, 메모리 제한이 빡빡한
+    컨테이너(CI/샌드박스)에서는 병렬 버퍼 할당이 ``MemoryError`` 로 실패할 수 있다.
+    그 경우 단일 스레드 모드(``mode.max_threads=1``)로 재시도하고, 옵션이 없는
+    구버전 pandas 에서는 청크 단위 읽기로 폴백한다.
+    """
+    try:
+        return pd.read_csv(path, header=None, names=RAW_COLUMNS)
+    except MemoryError:
+        pass
+    try:
+        with pd.option_context("mode.max_threads", 1):
+            return pd.read_csv(path, header=None, names=RAW_COLUMNS)
+    except (MemoryError, pd.errors.OptionError):
+        chunks = pd.read_csv(
+            path, header=None, names=RAW_COLUMNS, chunksize=20_000
+        )
+        return pd.concat(list(chunks), ignore_index=True)
+
+
 def load_nsl_kdd(
     split: str = "train",
     raw_dir: Path = RAW_DIR,
@@ -205,7 +227,7 @@ def load_nsl_kdd(
     if not path.exists():
         raise FileNotFoundError(f"NSL-KDD 파일이 없습니다: {path}")
 
-    df = pd.read_csv(path, header=None, names=RAW_COLUMNS)
+    df = _read_raw_csv(path)
     df[ATTACK_TYPE_COLUMN] = df["label_raw"].astype(str).str.strip().str.lower()
     df[TARGET_COLUMN] = (df[ATTACK_TYPE_COLUMN] != "normal").astype(np.int8)
     df[ATTACK_CATEGORY_COLUMN] = (

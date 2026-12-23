@@ -1,9 +1,12 @@
 # 🛡️ NetGuard MLOps
 
+[![CI](https://github.com/ssaminssamal/netguard-mlops/actions/workflows/ci.yml/badge.svg)](https://github.com/ssaminssamal/netguard-mlops/actions/workflows/ci.yml)
+
 > **네트워크 침입 탐지(NSL-KDD) + 데이터 드리프트 감지 + 자동 재학습·모델 승격 파이프라인**
 >
 > 정통 정형 ML(5종) · PyTorch Autoencoder(Zero-day 이상탐지) · SHAP/Permutation Importance ·
-> PSI/KS-Test 드리프트 감지 · Model Registry 기반 조건부 승격 · FastAPI 서빙
+> PSI/KS-Test 드리프트 감지 · Model Registry 기반 조건부 승격 · FastAPI 서빙 ·
+> **Streamlit 모니터링 대시보드 · Docker Compose · GitHub Actions CI**
 
 ---
 
@@ -19,7 +22,9 @@
 | **드리프트** | 수치형 **PSI + KS-Test**, 범주형 **PSI + 카이제곱** 검정 (41개 피처) |
 | **MLOps** | 드리프트 임계 초과 → 자동 재학습 → **Champion/Challenger 홀드아웃 비교** → 조건 충족 시 `models/production/` 승격 |
 | **서빙** | FastAPI `/health`, `/predict`, `/model-info` |
-| **검증** | `pytest` 16개 테스트 통과, 전체 파이프라인 실측 결과 본문 수록 |
+| **모니터링** | **Streamlit 대시보드** 4탭(성능 비교 · 드리프트 감시 · 재학습/레지스트리 · 실시간 이상 탐지 시뮬레이터) |
+| **배포/CI** | **Dockerfile · docker compose**(`api` + `dashboard`) · **GitHub Actions CI**(Python 3.12, pytest) |
+| **검증** | `pytest` **26개** 테스트 통과(파이프라인 16 + 대시보드 10), 전체 파이프라인 실측 결과 본문 수록 |
 
 ---
 
@@ -253,6 +258,19 @@ netguard-mlops/
 ├── requirements.txt
 ├── pytest.ini
 ├── .gitignore
+├── Dockerfile                 # FastAPI/Streamlit 공용 이미지 (CPU PyTorch, 비루트 실행)
+├── docker-compose.yml         # api(:8000) + dashboard(:8501) + 공용 volume
+├── docker-entrypoint.sh       # NETGUARD_BOOTSTRAP=1 시 학습 산출물 자동 생성
+├── .dockerignore
+├── .github/
+│   └── workflows/ci.yml       # GitHub Actions CI (Python 3.12, pytest, 데이터 캐시·재시도)
+├── dashboard/
+│   ├── __init__.py
+│   ├── core.py                # 리포트 로더·집계·로컬 예측·FastAPI 호출 (UI와 분리, 단위 테스트 대상)
+│   ├── presets.py             # 정상 / DoS / Probe / R2L 트래픽 프리셋(실제 NSL-KDD 레코드)
+│   └── app.py                 # Streamlit 4탭 모니터링 대시보드
+├── docs/
+│   └── dashboard-preview.png  # 대시보드 스크린샷
 ├── src/
 │   ├── __init__.py
 │   ├── data_pipeline.py      # NSL-KDD 다운로드·캐싱·라벨 정규화·TrafficPreprocessor·분리
@@ -262,7 +280,9 @@ netguard-mlops/
 │   ├── retrain_pipeline.py   # 드리프트 기반 자동 재학습 → Champion/Challenger → 승격
 │   └── app.py                # FastAPI /health, /predict, /model-info
 ├── tests/
-│   └── test_pipeline.py      # 데이터·학습·AE·드리프트·재학습·API 통합 테스트 (16개)
+│   ├── conftest.py            # 테스트 스레드 제한(메모리/스레드 상한 컨테이너 대응)
+│   ├── test_pipeline.py       # 데이터·학습·AE·드리프트·재학습·API 통합 테스트 (16개)
+│   └── test_dashboard.py      # 대시보드 core 단위 테스트 + Streamlit AppTest 렌더링 (10개)
 ├── notebooks/
 │   └── colab_gpu_training.ipynb  # Colab GPU 대용량 학습 노트북
 ├── models/                   # (gitignore) best_model.joblib, autoencoder.joblib,
@@ -310,8 +330,14 @@ uvicorn src.app:app --host 0.0.0.0 --port 8000
 #    운영 승격 모델을 서빙하려면:
 #    NETGUARD_MODEL_PATH=models/production/model.joblib uvicorn src.app:app --port 8000
 
-# 6) 테스트
-pytest
+# 6) Streamlit 모니터링 대시보드
+streamlit run dashboard/app.py      # http://localhost:8501
+
+# 7) Docker Compose (API :8000 + 대시보드 :8501 동시 기동)
+docker compose up --build
+
+# 8) 테스트
+pytest                              # 26개 (파이프라인 16 + 대시보드 10)
 ```
 
 ### 8.3 CLI 옵션 요약
@@ -365,7 +391,61 @@ curl -s http://localhost:8000/model-info
 
 ---
 
-## 10. Colab GPU 대용량 학습
+## 10. Week 3 — 실시간 모니터링 대시보드 · Docker · GitHub Actions CI
+
+### 10.1 Streamlit 모니터링 대시보드 (`dashboard/app.py`)
+
+![NetGuard 대시보드 미리보기](docs/dashboard-preview.png)
+
+`reports/` 의 5개 JSON 리포트를 읽어 4개 탭으로 시각화한다. 리포트가 아직 없으면 각 탭에서 생성 명령(`python src/train.py` 등)을 안내하고, 사이드바의 **🔄 리포트 다시 불러오기**로 재실행한다.
+
+| 탭 | 내용 | 입력 리포트 |
+|---|---|---|
+| ① **모델 성능 비교** | Val vs Test F1 / ROC-AUC / PR-AUC / FPR 비교 표 + 2×2 그룹 막대 차트, KDDTest+ F1-FPR 트레이드오프 산점도(지도학습 급락 vs Autoencoder F1 0.9074·FPR 0.0998), Permutation Importance Top 15 차트 | `metrics.json`, `feature_importance.json` |
+| ② **데이터 드리프트 감시** | 동일 분포 배치(안정) vs KDDTest+ 배치(드리프트) 경보 배지(`overall_drift`), 피처별 PSI Top 20(0.1/0.2/0.25 임계선), 수치형 KS-Test Statistic 차트, 드리프트 상세 표 | `drift_demo.json` |
+| ③ **자동 재학습 & 모델 레지스트리** | `v1 → v2` 승격 이력 표, Champion vs Challenger 홀드아웃 비교 카드·변화량 표, 배치별 재학습 파이프라인 단계(드리프트·조치·승격 사유) | `registry.json`, `retraining_log.json` |
+| ④ **실시간 이상 탐지 테스트** | `models/production/model.joblib` → 없으면 `best_model.joblib` 을 직접 로드(또는 FastAPI URL 호출). 정상·DoS(Neptune)·Probe(Satan)·R2L(Guess password) 프리셋 또는 `src_bytes`, `dst_bytes`, `duration`, `serror_rate`, `rerror_rate`, `service`, `flag` 등 주요 피처를 조절하면 즉시 이상 확률·판정·임계값 표시 | 모델 아티팩트 + (선택) FastAPI |
+
+실행:
+
+```bash
+# 리포트·모델이 없으면 먼저 생성
+python src/train.py
+python src/drift_detector.py
+python src/retrain_pipeline.py --fresh
+
+streamlit run dashboard/app.py     # http://localhost:8501
+```
+
+- 로직(`dashboard/core.py`)과 UI(`dashboard/app.py`)를 분리해 **Streamlit AppTest** 로 헤드리스 렌더링·프리셋 전환·모델 로드까지 테스트한다(`tests/test_dashboard.py` 10개).
+- 실측 프리셋 판정(운영 v2 모델): 정상 HTTP **0.0% → 정상**, DoS Neptune **100.0% → 이상**, Probe Satan **100.0% → 이상**, R2L Guess password **99.4% → 이상**.
+- 대시보드 스크린샷: `downloads/netguard-dashboard-preview.png` (탭 ① 성능 비교), `docs/dashboard-preview.png`
+
+### 10.2 Docker & Docker Compose (`Dockerfile`, `docker-compose.yml`)
+
+- `api` 서비스: `uvicorn src.app:app --host 0.0.0.0 --port 8000` (+ `/health` 헬스체크)
+- `dashboard` 서비스: `streamlit run dashboard/app.py --server.address=0.0.0.0 --server.port=8501`, `api` 가 healthy 가 된 뒤 기동
+- 공용 named volume(`netguard-models`, `netguard-reports`)으로 모델·리포트 공유
+- 새 클론처럼 `models/`, `reports/` 가 없는 빌드 컨텍스트에서는 `NETGUARD_BOOTSTRAP=1` 인 `api` 엔트리포인트(`docker-entrypoint.sh`)가 **데이터 다운로드 → 학습 → 드리프트 → 자동 재학습** 을 자동 실행해 산출물을 만든다.
+- PyTorch 는 CPU 전용 휠을 먼저 설치해 이미지 크기를 줄이고, 비루트 사용자(`netguard`)로 실행한다.
+
+```bash
+docker compose up --build        # API http://localhost:8000/docs · 대시보드 http://localhost:8501
+docker compose down              # volume 유지 (초기화: docker compose down -v)
+```
+
+### 10.3 GitHub Actions CI (`.github/workflows/ci.yml`)
+
+- `push` / `pull_request`(main) 및 수동 실행(`workflow_dispatch`) 시 **Python 3.12** 환경에서 의존성 설치 후 `pytest` 실행
+- `actions/cache` 로 NSL-KDD 원시 데이터(`data/raw/nsl_kdd`) 캐시, 다운로드 실패 시 3회 재시도
+- CPU PyTorch 인덱스 장애 시 기본 PyPI 로 폴백
+- 테스트 안정성: `tests/conftest.py` 에서 BLAS/OpenMP/joblib 스레드를 1로 제한해 메모리·스레드 상한이 빡빡한 컨테이너에서도 통과. `src/data_pipeline.py` 는 pandas 3.1 의 병렬 CSV 읽기가 `MemoryError` 로 실패하면 `mode.max_threads=1`(또는 청크 읽기)로 자동 폴백한다.
+- 대시보드 렌더링은 `streamlit.testing.v1.AppTest` 로, 실제 브라우저 없이 4개 탭·프리셋 전환·모델 로드 경로를 검증한다.
+- 의존성: `streamlit==1.69.0`, `altair==6.4.0` 을 `requirements.txt` 에 고정(pandas 3.1.2 / numpy 2.5.4 호환 — 기존 streamlit 1.45.1 충돌 경고 해소).
+
+---
+
+## 11. Colab GPU 대용량 학습
 
 `notebooks/colab_gpu_training.ipynb` 를 Colab(GPU 런타임)에서 열면 다음을 수행한다.
 
@@ -380,17 +460,17 @@ curl -s http://localhost:8000/model-info
 
 ---
 
-## 11. 3주 완성 로드맵
+## 12. 3주 완성 로드맵
 
 | 주차 | 목표 | 세부 내용 | 상태 |
 |---|---|---|---|
 | **Week 1** | 데이터·모델 베이스라인 | NSL-KDD 자동 다운로드/전처리, 정형 ML 5종 비교, PyTorch Autoencoder, F1/ROC-AUC/PR-AUC/FPR, SHAP·Permutation Importance, FastAPI 3 엔드포인트, pytest, Colab GPU 노트북 | ✅ 완료 (본 저장소) |
 | **Week 2** | 드리프트 감지·자동 재학습 | PSI/KS/카이제곱 드리프트 감지기, 희소 범주 풀링, 드리프트 임계 기반 재학습 트리거, Champion/Challenger 홀드아웃 비교, Model Registry 승격 게이트, 승격 이력·로그 | ✅ 완료 (본 저장소) |
-| **Week 3** | 운영 자동화·모니터링 | Dockerfile·docker-compose, GitHub Actions CI(pytest + 학습 스모크), MLflow 실험추적·레지스트리 연동, 스케줄링(Airflow/Prefect/GitHub Actions cron), Prometheus/Grafana + Slack 알림, API 인증·rate limit, Locust 부하 테스트, 클라우드 배포 | 🚧 로드맵 |
+| **Week 3** | 운영 자동화·모니터링 | **Streamlit 모니터링 대시보드(4탭) · Dockerfile/docker-compose(api+dashboard) · GitHub Actions CI(pytest + 데이터 캐시·재시도)** ✅ 완료 (본 저장소) · Roadmap: MLflow 실험추적, 스케줄링(Airflow/Prefect/cron), Prometheus/Grafana + Slack 알림, API 인증·rate limit, Locust 부하 테스트, 클라우드 배포 | ✅ 핵심 완료 (나머지 🚧 로드맵) |
 
 ---
 
-## 12. 설계 판단 & 트레이드오프
+## 13. 설계 판단 & 트레이드오프
 
 | 결정 | 이유 |
 |---|---|
@@ -406,7 +486,7 @@ curl -s http://localhost:8000/model-info
 
 ---
 
-## 13. 한계 및 개선 방향
+## 14. 한계 및 개선 방향
 
 - **데이터셋 시대**: NSL-KDD 는 1998년 KDD'99 기반이라 현대 트래픽(암호화 HTTPS, 클라우드)을 대표하지 못한다. → **CIC-IDS2017 / UNSW-NB15 / CIC-DDoS2019** 로더 확장.
 - **라벨 지연**: 실제 운영에서는 공격 라벨이 즉시 오지 않는다. → 의사 라벨링·능동학습·지연 라벨 파이프라인.
@@ -417,7 +497,7 @@ curl -s http://localhost:8000/model-info
 
 ---
 
-## 14. 참고 자료
+## 15. 참고 자료
 
 - Tavallaee, M., Bagheri, E., Lu, W., & Ghorbani, A. A. (2009). *A detailed analysis of the KDD CUP 99 data set*. IEEE CISDA.
 - NSL-KDD 미러: <https://github.com/defcom17/NSL_KDD> · Canadian Institute for Cybersecurity: <https://www.unb.ca/cic/datasets/nsl.html>

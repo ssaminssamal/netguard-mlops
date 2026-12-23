@@ -1,0 +1,89 @@
+# NetGuard MLOps 로컬 스택: FastAPI 추론 API (:8000) + Streamlit 모니터링 대시보드 (:8501)
+#
+#   docker compose up --build
+#   API Swagger : http://localhost:8000/docs
+#   Dashboard   : http://localhost:8501
+#
+# 모델/리포트 산출물은 named volume 으로 두 서비스가 공유한다.
+# api 가 먼저 부팅하며, 산출물이 없으면(NETGUARD_BOOTSTRAP=1) 학습 파이프라인을
+# 자동 생성한 뒤 healthy 상태가 되고, dashboard 는 그 뒤에 뜬다.
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: netguard-mlops:week3
+    container_name: netguard-api
+    command: ["uvicorn", "src.app:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      NETGUARD_BOOTSTRAP: "1"
+      NETGUARD_MODEL_PATH: /app/models/production/model.joblib
+      NETGUARD_METRICS_PATH: /app/reports/metrics.json
+      NETGUARD_REPORTS_DIR: /app/reports
+      NETGUARD_MODELS_DIR: /app/models
+    ports:
+      - "8000:8000"
+    volumes:
+      - netguard-models:/app/models
+      - netguard-reports:/app/reports
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 150s
+    restart: unless-stopped
+
+  dashboard:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: netguard-mlops:week3
+    container_name: netguard-dashboard
+    command:
+      - streamlit
+      - run
+      - dashboard/app.py
+      - --server.address=0.0.0.0
+      - --server.port=8501
+      - --server.headless=true
+      - --browser.gatherUsageStats=false
+    environment:
+      NETGUARD_BOOTSTRAP: "0"
+      NETGUARD_MODEL_PATH: /app/models/production/model.joblib
+      NETGUARD_METRICS_PATH: /app/reports/metrics.json
+      NETGUARD_REPORTS_DIR: /app/reports
+      NETGUARD_MODELS_DIR: /app/models
+      NETGUARD_API_URL: http://api:8000
+    ports:
+      - "8501:8501"
+    volumes:
+      - netguard-models:/app/models
+      - netguard-reports:/app/reports
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8501/_stcore/health', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+
+volumes:
+  netguard-models:
+  netguard-reports:
