@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Test / coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# 데이터셋 캐시 (data_pipeline.py 가 자동 다운로드)
+data/raw/
+data/processed/
+
+# 모델 아티팩트 / 레지스트리 / 리포트 (스크립트로 재생성)
+models/**/*.joblib
+models/**/*.pt
+models/registry/
+models/production/
+reports/*.json
+reports/*.csv
+reports/*.png
+reports/*.html
+
+# Env / OS / IDE
+.env
+.DS_Store
+.vscode/
+.idea/
+
+# 진행 기록 (개인 작업 노트)
+PLAN.md
+TODO.md
